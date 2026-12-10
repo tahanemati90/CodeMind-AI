@@ -1,0 +1,310 @@
+
+===== STATUS =====
+ M src/codemind/analyzers/static/variable_analyzer.py
+?? codemind_week1_snapshot.txt
+
+===== FILES =====
+src/codemind/analyzers/__init__.py
+src/codemind/analyzers/logic/__init__.py
+src/codemind/analyzers/performance/__init__.py
+src/codemind/analyzers/static/import_analyzer.py
+src/codemind/analyzers/static/__init__.py
+src/codemind/analyzers/static/logical_analyzer.py
+src/codemind/analyzers/static/variable_analyzer.py
+src/codemind/benchmarks/benchmark_runner.py
+src/codemind/benchmarks/__init__.py
+src/codemind/diagnostics/autofixer.py
+src/codemind/diagnostics/explainer.py
+src/codemind/diagnostics/__init__.py
+src/codemind/diagnostics/models.py
+src/codemind/engine.py
+src/codemind/fixer/__init__.py
+src/codemind/__init__.py
+src/codemind/intelligence/__init__.py
+src/codemind/intelligence/local_model/__init__.py
+src/codemind/intelligence/rules/__init__.py
+src/codemind/parser/__init__.py
+src/codemind/project/__init__.py
+src/codemind/runtime/debug_engine.py
+src/codemind/runtime/__init__.py
+src/codemind/utils/__init__.py
+tests/integration/test_engine_flow.py
+tests/unit/test_autofixer.py
+tests/unit/test_benchmark.py
+tests/unit/test_debug_engine.py
+tests/unit/test_diagnostic.py
+tests/unit/test_explainer.py
+tests/unit/test_logical_analyzer.py
+tests/unit/test_parser.py
+tests/unit/test_variable_analyzer.py
+
+===== VARIABLE ANALYZER =====
+     1	import ast
+     2	from codemind.diagnostics.models import Diagnostic, Severity
+     3	
+     4	class UndefinedVariableAnalyzer(ast.NodeVisitor):
+     5	    def __init__(self):
+     6	        self.diagnostics = []
+     7	        self.scopes = [{}]  # Stack of scopes, starting with global scope
+     8	        self.builtins = {
+     9	            'len', 'print', 'range', 'int', 'str', 'float', 'list', 'dict',
+    10	            'set', 'tuple', 'bool', 'abs', 'all', 'any', 'sum', 'min', 'max'
+    11	        }
+    12	
+    13	    def _current_scope(self):
+    14	        return self.scopes[-1]
+    15	
+    16	    def _is_defined(self, name):
+    17	        for scope in reversed(self.scopes):
+    18	            if name in scope:
+    19	                return True
+    20	        return name in self.builtins
+    21	
+    22	    def analyze(self, source_code: str) -> list[Diagnostic]:
+    23	        self.diagnostics = []
+    24	        self.scopes = [{}]
+    25	        try:
+    26	            tree = ast.parse(source_code)
+    27	        except SyntaxError as e:
+    28	            return [
+    29	                Diagnostic(
+    30	                    rule_id="CM001",
+    31	                    severity=Severity.ERROR,
+    32	                    category="syntax",
+    33	                    message=f"خطای سینتکس: {e.msg}",
+    34	                    line=e.lineno or 1,
+    35	                    column=e.offset or 1,
+    36	                    confidence=1.0,
+    37	                    source="parser"
+    38	                )
+    39	            ]
+    40	        
+    41	        self.visit(tree)
+    42	        return self.diagnostics
+    43	
+    44	    def visit_FunctionDef(self, node):
+    45	        # Function name is defined in current scope
+    46	        self._current_scope()[node.name] = node.lineno
+    47	        
+    48	        # New local scope for function body
+    49	        self.scopes.append({})
+    50	        
+    51	        # Arguments are defined in the new scope
+    52	        for arg in node.args.args:
+    53	            self._current_scope()[arg.arg] = arg.lineno
+    54	            
+    55	        for body_node in node.body:
+    56	            self.visit(body_node)
+    57	            
+    58	        self.scopes.pop()
+    59	
+    60	    def visit_Assign(self, node):
+    61	        for target in node.targets:
+    62	            if isinstance(target, ast.Name):
+    63	                self._current_scope()[target.id] = target.lineno
+    64	        self.generic_visit(node)
+    65	
+    66	    def visit_Name(self, node):
+    67	        if isinstance(node.ctx, ast.Load):
+    68	            if not self._is_defined(node.id):
+    69	                self.diagnostics.append(
+    70	                    Diagnostic(
+    71	                        rule_id="CM006",
+    72	                        severity=Severity.ERROR,
+    73	                        category="scope",
+    74	                        message=f"متغیر تعریف‌نشده: '{node.id}'",
+    75	                        line=node.lineno,
+    76	                        column=node.col_offset + 1,
+    77	                        confidence=0.95,
+    78	                        source="static_analyzer",
+    79	                        suggestion=f"متغیر '{node.id}' قبل از استفاده مقداردهی نشده است."
+    80	                    )
+    81	                )
+    82	        self.generic_visit(node)
+
+===== STATIC ANALYZERS =====
+src/codemind/analyzers/static/import_analyzer.py
+src/codemind/analyzers/static/__init__.py
+src/codemind/analyzers/static/logical_analyzer.py
+src/codemind/analyzers/static/variable_analyzer.py
+
+===== DEBUG ENGINE FILES =====
+src/codemind/runtime/debug_engine.py
+
+===== AUTOFIX FILES =====
+src/codemind/diagnostics/autofixer.py
+
+===== CURRENT TEST RESULT =====
+FF...................................F..F                                [100%]
+=================================== FAILURES ===================================
+______________________ test_engine_finds_multiple_issues _______________________
+
+    def test_engine_finds_multiple_issues() -> None:
+        engine = AnalysisEngine()
+        source = """
+    x = 10
+    print(y)
+    z = x + a
+    """
+>       results = engine.analyze_source(source)
+                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/integration/test_engine_flow.py:11: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <codemind.engine.AnalysisEngine object at 0x7083ea951af0>
+source = '\nx = 10\nprint(y)\nz = x + a\n', filename = 'main.py'
+
+    def analyze_source(self, source: str, filename: str = "main.py") -> list[Diagnostic]:
+        all_diagnostics: list[Diagnostic] = []
+    
+        for analyzer in self.analyzers:
+>           all_diagnostics.extend(analyzer.analyze(source, filename))
+                                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E           TypeError: UndefinedVariableAnalyzer.analyze() takes 2 positional arguments but 3 were given
+
+src/codemind/engine.py:18: TypeError
+_______________ test_engine_combines_analyzers_and_sorts_by_line _______________
+
+    def test_engine_combines_analyzers_and_sorts_by_line() -> None:
+        engine = AnalysisEngine()
+        source = "import os\nprint(missing)\n"
+>       results = engine.analyze_source(source)
+                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/integration/test_engine_flow.py:22: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <codemind.engine.AnalysisEngine object at 0x7083ea97b320>
+source = 'import os\nprint(missing)\n', filename = 'main.py'
+
+    def analyze_source(self, source: str, filename: str = "main.py") -> list[Diagnostic]:
+        all_diagnostics: list[Diagnostic] = []
+    
+        for analyzer in self.analyzers:
+>           all_diagnostics.extend(analyzer.analyze(source, filename))
+                                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E           TypeError: UndefinedVariableAnalyzer.analyze() takes 2 positional arguments but 3 were given
+
+src/codemind/engine.py:18: TypeError
+_______________________ test_reports_undefined_variable ________________________
+
+    def test_reports_undefined_variable() -> None:
+        analyzer = UndefinedVariableAnalyzer()
+        source = "print(x)\n"
+>       diagnostics = analyzer.analyze(source)
+                      ^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/unit/test_variable_analyzer.py:7: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+src/codemind/analyzers/static/variable_analyzer.py:41: in analyze
+    self.visit(tree)
+/usr/lib/python3.12/ast.py:407: in visit
+    return visitor(node)
+           ^^^^^^^^^^^^^
+/usr/lib/python3.12/ast.py:415: in generic_visit
+    self.visit(item)
+/usr/lib/python3.12/ast.py:407: in visit
+    return visitor(node)
+           ^^^^^^^^^^^^^
+/usr/lib/python3.12/ast.py:417: in generic_visit
+    self.visit(value)
+/usr/lib/python3.12/ast.py:407: in visit
+    return visitor(node)
+           ^^^^^^^^^^^^^
+/usr/lib/python3.12/ast.py:415: in generic_visit
+    self.visit(item)
+/usr/lib/python3.12/ast.py:407: in visit
+    return visitor(node)
+           ^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <codemind.analyzers.static.variable_analyzer.UndefinedVariableAnalyzer object at 0x7083ea97b110>
+node = <ast.Name object at 0x7083ea9f6b50>
+
+    def visit_Name(self, node):
+        if isinstance(node.ctx, ast.Load):
+            if not self._is_defined(node.id):
+                self.diagnostics.append(
+>                   Diagnostic(
+                        rule_id="CM006",
+                        severity=Severity.ERROR,
+                        category="scope",
+                        message=f"متغیر تعریف‌نشده: '{node.id}'",
+                        line=node.lineno,
+                        column=node.col_offset + 1,
+                        confidence=0.95,
+                        source="static_analyzer",
+                        suggestion=f"متغیر '{node.id}' قبل از استفاده مقداردهی نشده است."
+                    )
+                )
+E               TypeError: Diagnostic.__init__() missing 1 required positional argument: 'file'
+
+src/codemind/analyzers/static/variable_analyzer.py:70: TypeError
+__________ test_reports_undefined_if_used_before_definition_in_scope ___________
+
+    def test_reports_undefined_if_used_before_definition_in_scope() -> None:
+        analyzer = UndefinedVariableAnalyzer()
+        # اینجا x قبل از اینکه تعریف شود، چاپ شده.
+        # الان احتمالاً تحلیلگر چون در کل اسکوپ x را می‌بیند، فکر می‌کند همه چیز درست است!
+        source = "def func():\n    print(x)\n    x = 10\n"
+>       diagnostics = analyzer.analyze(source)
+                      ^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/unit/test_variable_analyzer.py:33: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+src/codemind/analyzers/static/variable_analyzer.py:41: in analyze
+    self.visit(tree)
+/usr/lib/python3.12/ast.py:407: in visit
+    return visitor(node)
+           ^^^^^^^^^^^^^
+/usr/lib/python3.12/ast.py:415: in generic_visit
+    self.visit(item)
+/usr/lib/python3.12/ast.py:407: in visit
+    return visitor(node)
+           ^^^^^^^^^^^^^
+src/codemind/analyzers/static/variable_analyzer.py:56: in visit_FunctionDef
+    self.visit(body_node)
+/usr/lib/python3.12/ast.py:407: in visit
+    return visitor(node)
+           ^^^^^^^^^^^^^
+/usr/lib/python3.12/ast.py:417: in generic_visit
+    self.visit(value)
+/usr/lib/python3.12/ast.py:407: in visit
+    return visitor(node)
+           ^^^^^^^^^^^^^
+/usr/lib/python3.12/ast.py:415: in generic_visit
+    self.visit(item)
+/usr/lib/python3.12/ast.py:407: in visit
+    return visitor(node)
+           ^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <codemind.analyzers.static.variable_analyzer.UndefinedVariableAnalyzer object at 0x7083ea9f2270>
+node = <ast.Name object at 0x7083ea7d6a50>
+
+    def visit_Name(self, node):
+        if isinstance(node.ctx, ast.Load):
+            if not self._is_defined(node.id):
+                self.diagnostics.append(
+>                   Diagnostic(
+                        rule_id="CM006",
+                        severity=Severity.ERROR,
+                        category="scope",
+                        message=f"متغیر تعریف‌نشده: '{node.id}'",
+                        line=node.lineno,
+                        column=node.col_offset + 1,
+                        confidence=0.95,
+                        source="static_analyzer",
+                        suggestion=f"متغیر '{node.id}' قبل از استفاده مقداردهی نشده است."
+                    )
+                )
+E               TypeError: Diagnostic.__init__() missing 1 required positional argument: 'file'
+
+src/codemind/analyzers/static/variable_analyzer.py:70: TypeError
+=========================== short test summary info ============================
+FAILED tests/integration/test_engine_flow.py::test_engine_finds_multiple_issues
+FAILED tests/integration/test_engine_flow.py::test_engine_combines_analyzers_and_sorts_by_line
+FAILED tests/unit/test_variable_analyzer.py::test_reports_undefined_variable
+FAILED tests/unit/test_variable_analyzer.py::test_reports_undefined_if_used_before_definition_in_scope
+4 failed, 37 passed in 1.15s

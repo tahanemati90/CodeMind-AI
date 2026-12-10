@@ -1,0 +1,241 @@
+from __future__ import annotations
+
+import queue
+import threading
+import customtkinter as ctk
+
+from models.finding import Finding
+from services.core_analysis_service import CoreAnalysisService
+from ui.theme import COLORS
+
+
+class AnalysisDashboard(ctk.CTkToplevel):
+    """Dashboard for static Python analysis."""
+
+    FILTERS = ("All", "Critical", "Errors", "Warnings", "Info")
+    SEVERITY_COLORS = {
+        "critical": COLORS["danger"],
+        "error": COLORS["danger"],
+        "warning": COLORS["warning"],
+        "info": COLORS["cyan"],
+    }
+
+    def __init__(self, master, project):
+        super().__init__(master)
+        self.project = project
+        self.service = CoreAnalysisService()
+        self.result_queue: queue.Queue = queue.Queue()
+        self.findings: list[Finding] = []
+        self.is_running = False
+
+        self.title(f"Analysis | {project.name}")
+        self.geometry("1000x700")
+        self.minsize(780, 560)
+        self.configure(fg_color=COLORS["bg"])
+        self.transient(master)
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(3, weight=1)
+        self._build_ui()
+        self.after(120, self._poll_worker)
+
+    def _build_ui(self):
+        header = ctk.CTkFrame(self, fg_color="transparent")
+        header.grid(row=0, column=0, sticky="ew", padx=24, pady=(22, 12))
+        header.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(header, text="Code Analysis", text_color=COLORS["text"],
+                     font=("Segoe UI", 26, "bold")).grid(row=0, column=0, sticky="w")
+        btn_frame = ctk.CTkFrame(header, fg_color="transparent")
+        btn_frame.grid(row=0, column=1, sticky="e")
+
+        self.run_button = ctk.CTkButton(
+            btn_frame, text="Run Analysis", height=38, width=120,
+            fg_color=COLORS["emerald"], hover_color=COLORS["emerald_hover"],
+            command=self.run_analysis)
+        self.run_button.pack(side="left", padx=(0, 8))
+
+        self.clear_button = ctk.CTkButton(
+            btn_frame, text="Clear Results", height=38, width=120,
+            fg_color="#4a4a4a", hover_color="#5e5e5e",
+            command=self.clear_results)
+        self.clear_button.pack(side="left")
+
+        ctk.CTkLabel(self, text=f"Project: {self.project.name}  •  {self.project.root_path}",
+                     text_color=COLORS["muted"], font=("Segoe UI", 11),
+                     anchor="w").grid(row=1, column=0, sticky="ew", padx=26, pady=(0, 10))
+
+        notice = ctk.CTkFrame(self, fg_color="#302817", corner_radius=9)
+        notice.grid(row=2, column=0, sticky="ew", padx=24, pady=(0, 14))
+        ctk.CTkLabel(notice,
+            text="STATIC ANALYSIS  •  Python source files are read without running project code.",
+            text_color="#f6c66b", font=("Segoe UI", 11, "bold"), anchor="w"
+        ).pack(fill="x", padx=14, pady=10)
+
+        body = ctk.CTkFrame(self, fg_color="transparent")
+        body.grid(row=3, column=0, sticky="nsew", padx=24, pady=(0, 22))
+        body.grid_columnconfigure(0, weight=3)
+        body.grid_columnconfigure(1, weight=2)
+        body.grid_rowconfigure(1, weight=1)
+
+        stats = ctk.CTkFrame(body, fg_color="transparent")
+        stats.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 14))
+        for col in range(4):
+            stats.grid_columnconfigure(col, weight=1)
+        self.stat_labels = {}
+        for col, (key, label) in enumerate((("critical", "Critical"), ("error", "Errors"),
+                                             ("warning", "Warnings"), ("info", "Info"))):
+            card = ctk.CTkFrame(stats, fg_color=COLORS["surface"], corner_radius=10)
+            card.grid(row=0, column=col, sticky="ew", padx=(0 if col == 0 else 7, 7))
+            ctk.CTkLabel(card, text=label, text_color=COLORS["muted"],
+                         font=("Segoe UI", 11)).pack(anchor="w", padx=13, pady=(10, 2))
+            value = ctk.CTkLabel(card, text="0", text_color=COLORS["text"],
+                                 font=("Segoe UI", 22, "bold"))
+            value.pack(anchor="w", padx=13, pady=(0, 10))
+            self.stat_labels[key] = value
+
+        left = ctk.CTkFrame(body, fg_color=COLORS["surface"], corner_radius=12)
+        left.grid(row=1, column=0, sticky="nsew", padx=(0, 8))
+        left.grid_rowconfigure(2, weight=1)
+        left.grid_columnconfigure(0, weight=1)
+        bar = ctk.CTkFrame(left, fg_color="transparent")
+        bar.grid(row=0, column=0, sticky="ew", padx=14, pady=(14, 8))
+        ctk.CTkLabel(bar, text="Findings", text_color=COLORS["text"],
+                     font=("Segoe UI", 16, "bold")).pack(side="left")
+        self.filter_menu = ctk.CTkOptionMenu(
+            bar, values=list(self.FILTERS), width=115, height=30,
+            fg_color=COLORS["surface_alt"], button_color=COLORS["emerald"],
+            command=self._render_findings)
+        self.filter_menu.set("All")
+        self.filter_menu.pack(side="right")
+        self.progress = ctk.CTkProgressBar(left, progress_color=COLORS["emerald"])
+        self.progress.grid(row=1, column=0, sticky="ew", padx=15, pady=(0, 8))
+        self.progress.set(0)
+        self.finding_list = ctk.CTkScrollableFrame(left, fg_color="transparent")
+        self.finding_list.grid(row=2, column=0, sticky="nsew", padx=8, pady=(0, 8))
+        self.empty_label = ctk.CTkLabel(self.finding_list,
+            text="No analysis results yet.\nSelect Run Analysis to scan the project.",
+            text_color=COLORS["muted"], font=("Segoe UI", 13))
+        self.empty_label.pack(expand=True, pady=45)
+
+        right = ctk.CTkFrame(body, fg_color=COLORS["surface"], corner_radius=12)
+        right.grid(row=1, column=1, sticky="nsew", padx=(8, 0))
+        right.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(right, text="Finding Details", text_color=COLORS["text"],
+                     font=("Segoe UI", 16, "bold")).pack(anchor="w", padx=16, pady=(16, 12))
+        self.detail_title = ctk.CTkLabel(right, text="Select a finding", text_color=COLORS["muted"],
+                                         font=("Segoe UI", 14, "bold"), wraplength=300,
+                                         justify="left", anchor="w")
+        self.detail_title.pack(fill="x", padx=16, pady=(4, 10))
+        self.detail_meta = ctk.CTkLabel(right, text="", text_color=COLORS["cyan"],
+                                        font=("Segoe UI", 11), anchor="w")
+        self.detail_meta.pack(fill="x", padx=16, pady=4)
+        ctk.CTkLabel(right, text="Suggestion", text_color=COLORS["muted"],
+                     font=("Segoe UI", 11, "bold")).pack(anchor="w", padx=16, pady=(20, 5))
+        self.detail_suggestion = ctk.CTkLabel(right, text="Choose an item from the findings list.",
+            text_color=COLORS["text"], font=("Segoe UI", 12), wraplength=300,
+            justify="left", anchor="nw")
+        self.detail_suggestion.pack(fill="x", padx=16, pady=4)
+        self.status_label = ctk.CTkLabel(right, text="Status: Waiting", text_color=COLORS["muted"],
+                                         font=("Segoe UI", 11), anchor="w")
+        self.status_label.pack(side="bottom", fill="x", padx=16, pady=16)
+
+    def run_analysis(self):
+        if self.is_running:
+            return
+        self.is_running = True
+        self.findings = []
+        self.detail_title.configure(text="Select a finding", text_color=COLORS["muted"])
+        self.detail_meta.configure(text="")
+        self.detail_suggestion.configure(text="Choose an item from the findings list.")
+        self._update_stats()
+        self._render_findings()
+        self.progress.set(0)
+        self.run_button.configure(state="disabled", text="Analyzing…")
+        self.status_label.configure(text="Status: Analyzing Python files…")
+
+        def progress_update(value):
+            self.result_queue.put(("progress", value))
+
+        def worker():
+            try:
+                result = self.service.analyze(self.project.root_path, progress_update)
+                self.result_queue.put(("done", result))
+            except Exception as exc:  # surfaced safely on the UI thread
+                self.result_queue.put(("error", str(exc)))
+
+        threading.Thread(target=worker, name="codemind-core-analysis", daemon=True).start()
+
+    def _poll_worker(self):
+        try:
+            while True:
+                kind, payload = self.result_queue.get_nowait()
+                if kind == "progress":
+                    self.progress.set(payload / 100)
+                elif kind == "done":
+                    self.findings = payload
+                    self.is_running = False
+                    self.run_button.configure(state="normal", text="Run Analysis")
+                    self.status_label.configure(text=f"Status: Completed — {len(self.findings)} finding(s)")
+                    self.progress.set(1)
+                    self._update_stats()
+                    self._render_findings()
+                elif kind == "error":
+                    self.is_running = False
+                    self.run_button.configure(state="normal", text="Run Analysis")
+                    self.status_label.configure(text=f"Status: Analysis failed — {payload}")
+        except queue.Empty:
+            pass
+        if self.winfo_exists():
+            self.after(100, self._poll_worker)
+
+    def _update_stats(self):
+        for severity, label in self.stat_labels.items():
+            label.configure(text=str(sum(f.severity == severity for f in self.findings)))
+
+    def _render_findings(self, _value=None):
+        for child in self.finding_list.winfo_children():
+            child.destroy()
+        selected_filter = self.filter_menu.get().lower()
+        visible = [f for f in self.findings if selected_filter == "all" or
+                   (selected_filter == "errors" and f.severity in ("error", "critical")) or
+                   f.severity == selected_filter.rstrip("s")]
+        if not visible:
+            ctk.CTkLabel(self.finding_list, text="No findings match this filter.",
+                         text_color=COLORS["muted"]).pack(pady=30)
+            return
+        for finding in visible:
+            location = self._finding_location(finding)
+            color = self.SEVERITY_COLORS.get(finding.severity, COLORS["muted"])
+            card = ctk.CTkFrame(self.finding_list, fg_color=COLORS["surface_alt"], corner_radius=9)
+            card.pack(fill="x", padx=4, pady=5)
+            card.grid_columnconfigure(0, weight=1)
+            title = ctk.CTkLabel(card, text=f"{finding.rule_id}  •  {finding.message}",
+                text_color=COLORS["text"], font=("Segoe UI", 11, "bold"),
+                wraplength=430, justify="left", anchor="w")
+            title.grid(row=0, column=0, sticky="ew", padx=11, pady=(9, 4))
+            ctk.CTkLabel(card, text=f"{finding.severity.upper()}  |  {location}",
+                text_color=color, font=("Segoe UI", 10)).grid(
+                    row=1, column=0, sticky="w", padx=11, pady=(0, 8))
+            ctk.CTkButton(card, text="View details", height=26, width=95,
+                fg_color=COLORS["surface"], hover_color=COLORS["border"],
+                command=lambda item=finding: self._show_details(item)
+            ).grid(row=0, column=1, rowspan=2, padx=9)
+
+    @staticmethod
+    def _finding_location(finding: Finding) -> str:
+        if finding.line is None:
+            return finding.file
+        return f"{finding.file}:{finding.line}"
+
+    def _show_details(self, finding: Finding):
+        location = self._finding_location(finding)
+        self.detail_title.configure(text=finding.message, text_color=self.SEVERITY_COLORS[finding.severity])
+        self.detail_meta.configure(text=f"{finding.rule_id}  •  {finding.severity.upper()}\n{location}\nCategory: {finding.category}")
+        self.detail_suggestion.configure(text=finding.suggestion or "No suggestion available.")
+
+    def clear_results(self):
+        self.findings = []
+        self._render_findings()
+        for severity in ("critical", "error", "warning", "info"):
+            if severity in self.summary_labels:
+                self.summary_labels[severity].configure(text="0")
+        messagebox.showinfo("Cleared", "Analysis results have been cleared.")

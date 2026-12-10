@@ -1,61 +1,89 @@
 import ast
-
 from codemind.diagnostics.models import Diagnostic, Severity
 
 
 class LogicalAnalyzer(ast.NodeVisitor):
     def __init__(self) -> None:
         self.diagnostics: list[Diagnostic] = []
+        self.filename: str = "main.py"
 
-    def analyze(self, source: str) -> list[Diagnostic]:
+    def analyze(
+        self, source: str, filename: str = "main.py"
+    ) -> list[Diagnostic]:
         self.diagnostics = []
-        tree = ast.parse(source)
+        self.filename = filename
+        tree = ast.parse(source, filename=filename)
         self.visit(tree)
         return self.diagnostics
 
+    def _block_guarantees_exit(self, body: list[ast.stmt]) -> bool:
+        """بررسی می‌کند که آیا این بلاک قطعاً به return یا raise ختم می‌شود یا خیر."""
+        if not body:
+            return False
+        for stmt in body:
+            if isinstance(stmt, (ast.Return, ast.Raise)):
+                return True
+            if isinstance(stmt, ast.If):
+                if stmt.orelse and self._block_guarantees_exit(stmt.body) and self._block_guarantees_exit(stmt.orelse):
+                    return True
+        return False
+
+    @staticmethod
+    def _function_has_value_return(node: ast.FunctionDef) -> bool:
+        """پیدا کردن return دارای مقدار، بدون ورود به توابع تو‌در‌تو."""
+        stack = list(node.body)
+        while stack:
+            current = stack.pop()
+            if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                continue
+            if isinstance(current, ast.Return) and current.value is not None:
+                return True
+            stack.extend(ast.iter_child_nodes(current))
+        return False
+
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-        if not node.body:
-            return
-        last_stmt = node.body[-1]
-        if not isinstance(last_stmt, (ast.Return, ast.Raise)):
-            self.diagnostics.append(
-                Diagnostic(
-                    rule_id="CM007",
-                    severity=Severity.WARNING,
-                    category="Logical",
-                    message="Function does not return a value in all code paths.",
-                    file="<unknown>",
-                    line=node.lineno,
-                    column=node.col_offset + 1,
-                    confidence=0.7,
-                    source="LogicalAnalyzer",
-                    suggestion="Add a 'return' statement at the end of the function.",
+        # CM007: بررسی بازگشت ناقص، بدون پیمایش تکراری AST
+        has_value_return = self._function_has_value_return(node)
+
+        if has_value_return:
+            if not self._block_guarantees_exit(node.body):
+                self.diagnostics.append(
+                    Diagnostic(
+                        rule_id="CM007",
+                        severity=Severity.WARNING,
+                        category="Logical",
+                        message="Function returns a value in some paths, but lacks a guaranteed terminal return/raise.",
+                        file=self.filename,
+                        line=node.lineno,
+                        column=node.col_offset + 1,
+                        confidence=0.8,
+                        source="LogicalAnalyzer",
+                        suggestion="Ensure all execution paths explicitly return a value or raise an exception.",
+                    )
                 )
-            )
         self.generic_visit(node)
 
     def visit_BinOp(self, node: ast.BinOp) -> None:
-        if (
-            isinstance(node.op, ast.Div)
-            and isinstance(node.right, ast.Constant)
-            and node.right.value == 0
-        ):
-            self.diagnostics.append(
-                Diagnostic(
-                    rule_id="CM002",
-                    severity=Severity.ERROR,
-                    category="Logical",
-                    message="Division by zero detected.",
-                    file="<unknown>",
-                    line=node.lineno,
-                    column=node.col_offset + 1,
-                    confidence=1.0,
-                    source="LogicalAnalyzer",
+        # CM002: پوشش تمام حالات تقسیم و باقیمانده بر صفر
+        if isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)):
+            if isinstance(node.right, ast.Constant) and node.right.value == 0:
+                self.diagnostics.append(
+                    Diagnostic(
+                        rule_id="CM002",
+                        severity=Severity.ERROR,
+                        category="Logical",
+                        message="Division by zero detected.",
+                        file=self.filename,
+                        line=node.lineno,
+                        column=node.col_offset + 1,
+                        confidence=1.0,
+                        source="LogicalAnalyzer",
+                    )
                 )
-            )
         self.generic_visit(node)
 
     def visit_Subscript(self, node: ast.Subscript) -> None:
+        # CM006: بررسی اندیس خارج از محدوده برای لیست، تاپل و رشته‌های ایستا
         sequence_length: int | None = None
         if isinstance(node.value, (ast.List, ast.Tuple)):
             sequence_length = len(node.value.elts)
@@ -91,7 +119,7 @@ class LogicalAnalyzer(ast.NodeVisitor):
                         f"Index {index_value} is out of range for a sequence "
                         f"of length {sequence_length}."
                     ),
-                    file="<unknown>",
+                    file=self.filename,
                     line=node.lineno,
                     column=node.col_offset + 1,
                     confidence=1.0,
@@ -102,26 +130,30 @@ class LogicalAnalyzer(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Compare(self, node: ast.Compare) -> None:
-        for op in node.ops:
+        # CM003: مقایسه دوطرفه با None
+        is_none_left = isinstance(node.left, ast.Constant) and node.left.value is None
+
+        for op, comparator in zip(node.ops, node.comparators):
             if isinstance(op, (ast.Eq, ast.NotEq)):
-                for comparator in node.comparators:
-                    if isinstance(comparator, ast.Constant) and comparator.value is None:
-                        self.diagnostics.append(
-                            Diagnostic(
-                                rule_id="CM003",
-                                severity=Severity.WARNING,
-                                category="Logical",
-                                message="Use 'is None' or 'is not None' to compare with None.",
-                                file="<unknown>",
-                                line=node.lineno,
-                                column=node.col_offset + 1,
-                                confidence=0.9,
-                                source="LogicalAnalyzer",
-                            )
+                is_none_right = isinstance(comparator, ast.Constant) and comparator.value is None
+                if is_none_left or is_none_right:
+                    self.diagnostics.append(
+                        Diagnostic(
+                            rule_id="CM003",
+                            severity=Severity.WARNING,
+                            category="Logical",
+                            message="Use 'is None' or 'is not None' to compare with None.",
+                            file=self.filename,
+                            line=node.lineno,
+                            column=node.col_offset + 1,
+                            confidence=0.9,
+                            source="LogicalAnalyzer",
                         )
+                    )
         self.generic_visit(node)
 
     def visit_While(self, node: ast.While) -> None:
+        # CM005: حلقه مشکوک یا بی‌نهایت
         is_constant_true = isinstance(node.test, ast.Constant) and node.test.value is True
         has_break = any(
             isinstance(child, ast.Break)
@@ -141,7 +173,7 @@ class LogicalAnalyzer(ast.NodeVisitor):
                     severity=Severity.WARNING,
                     category="Logical",
                     message="Potential infinite loop: 'while True' has no break.",
-                    file="<unknown>",
+                    file=self.filename,
                     line=node.lineno,
                     column=node.col_offset + 1,
                     confidence=0.8,
@@ -152,6 +184,7 @@ class LogicalAnalyzer(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_If(self, node: ast.If) -> None:
+        # CM004: شرط ثابت
         if isinstance(node.test, ast.Constant) and isinstance(node.test.value, bool):
             self.diagnostics.append(
                 Diagnostic(
@@ -159,7 +192,7 @@ class LogicalAnalyzer(ast.NodeVisitor):
                     severity=Severity.WARNING,
                     category="Logical",
                     message=f"Constant condition '{node.test.value}' detected.",
-                    file="<unknown>",
+                    file=self.filename,
                     line=node.lineno,
                     column=node.col_offset + 1,
                     confidence=1.0,

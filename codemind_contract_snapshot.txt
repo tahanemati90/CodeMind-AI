@@ -1,0 +1,425 @@
+
+===== ENGINE =====
+     1	from codemind.analyzers.static import UndefinedVariableAnalyzer, UnusedImportAnalyzer
+     2	from codemind.diagnostics import Diagnostic
+     3	
+     4	
+     5	class AnalysisEngine:
+     6	    """موتور اصلی برای اجرای تمام تحلیلگرهای ثبت‌شده."""
+     7	
+     8	    def __init__(self) -> None:
+     9	        self.analyzers = [
+    10	            UndefinedVariableAnalyzer(),
+    11	            UnusedImportAnalyzer(),
+    12	        ]
+    13	
+    14	    def analyze_source(self, source: str, filename: str = "main.py") -> list[Diagnostic]:
+    15	        all_diagnostics: list[Diagnostic] = []
+    16	
+    17	        for analyzer in self.analyzers:
+    18	            all_diagnostics.extend(analyzer.analyze(source, filename))
+    19	
+    20	        return sorted(all_diagnostics, key=lambda d: (d.line or 0, d.column or 0))
+
+===== MODELS =====
+     1	from dataclasses import asdict, dataclass
+     2	from enum import StrEnum
+     3	from typing import Any
+     4	
+     5	
+     6	class Severity(StrEnum):
+     7	    ERROR = "error"
+     8	    WARNING = "warning"
+     9	    INFO = "info"
+    10	
+    11	
+    12	@dataclass(frozen=True, slots=True)
+    13	class Diagnostic:
+    14	    rule_id: str
+    15	    severity: Severity
+    16	    category: str
+    17	    message: str
+    18	    file: str
+    19	    line: int | None
+    20	    column: int | None
+    21	    confidence: float
+    22	    source: str
+    23	    suggestion: str | None = None
+    24	
+    25	    def __post_init__(self) -> None:
+    26	        if not self.rule_id.strip():
+    27	            raise ValueError("rule_id cannot be empty")
+    28	        if not self.message.strip():
+    29	            raise ValueError("message cannot be empty")
+    30	        if not 0.0 <= self.confidence <= 1.0:
+    31	            raise ValueError("confidence must be between 0 and 1")
+    32	        if self.line is not None and self.line < 1:
+    33	            raise ValueError("line must be greater than or equal to 1")
+    34	        if self.column is not None and self.column < 1:
+    35	            raise ValueError("column must be greater than or equal to 1")
+    36	
+    37	    def to_dict(self) -> dict[str, Any]:
+    38	        data = asdict(self)
+    39	        data["severity"] = self.severity.value
+    40	        return data
+    41	
+    42	
+    43	@dataclass(frozen=True, slots=True)
+    44	class ExecutionResult:
+    45	    stdout: str
+    46	    stderr: str
+    47	    exit_code: int
+    48	    timed_out: bool
+    49	    traceback: str | None = None
+    50	
+    51	    def to_dict(self) -> dict[str, Any]:
+    52	        return asdict(self)
+
+===== IMPORT ANALYZER =====
+     1	import ast
+     2	
+     3	from codemind.diagnostics import Diagnostic, Severity
+     4	
+     5	
+     6	class _ImportCollector(ast.NodeVisitor):
+     7	    """Collect imported names and every name loaded anywhere in the module."""
+     8	
+     9	    def __init__(self) -> None:
+    10	        self.imports: dict[str, ast.Import | ast.ImportFrom] = {}
+    11	        self.used: set[str] = set()
+    12	
+    13	    def visit_Import(self, node: ast.Import) -> None:
+    14	        for alias in node.names:
+    15	            bound = alias.asname or alias.name.split(".")[0]
+    16	            self.imports.setdefault(bound, node)
+    17	
+    18	    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+    19	        for alias in node.names:
+    20	            if alias.name == "*":
+    21	                continue
+    22	            bound = alias.asname or alias.name
+    23	            self.imports.setdefault(bound, node)
+    24	
+    25	    def visit_Name(self, node: ast.Name) -> None:
+    26	        if isinstance(node.ctx, ast.Load):
+    27	            self.used.add(node.id)
+    28	
+    29	    def visit_Attribute(self, node: ast.Attribute) -> None:
+    30	        # for "import os.path" style access, the root name is what matters
+    31	        self.generic_visit(node)
+    32	
+    33	
+    34	class UnusedImportAnalyzer:
+    35	    """Report imported names that are never referenced in the module."""
+    36	
+    37	    rule_id = "CM002"
+    38	
+    39	    def analyze(self, source: str, filename: str = "<memory>") -> list[Diagnostic]:
+    40	        try:
+    41	            tree = ast.parse(source, filename=filename)
+    42	        except SyntaxError:
+    43	            # syntax errors are reported by the syntax/name analyzer, not here
+    44	            return []
+    45	
+    46	        collector = _ImportCollector()
+    47	        collector.visit(tree)
+    48	
+    49	        diagnostics: list[Diagnostic] = []
+    50	        for name, node in collector.imports.items():
+    51	            if name in collector.used:
+    52	                continue
+    53	            diagnostics.append(
+    54	                Diagnostic(
+    55	                    rule_id=self.rule_id,
+    56	                    severity=Severity.INFO,
+    57	                    category="unused-import",
+    58	                    message=f"«{name}» import شده اما استفاده نشده است.",
+    59	                    file=filename,
+    60	                    line=node.lineno,
+    61	                    column=node.col_offset + 1,
+    62	                    confidence=0.9,
+    63	                    source="ast",
+    64	                    suggestion=f"اگر لازم نیست، خط import مربوط به «{name}» را حذف کنید.",
+    65	                )
+    66	            )
+    67	
+    68	        return diagnostics
+
+===== LOGICAL ANALYZER (head) =====
+import ast
+
+from codemind.diagnostics.models import Diagnostic, Severity
+
+
+class LogicalAnalyzer(ast.NodeVisitor):
+    def __init__(self) -> None:
+        self.diagnostics: list[Diagnostic] = []
+
+    def analyze(self, source: str) -> list[Diagnostic]:
+        self.diagnostics = []
+        tree = ast.parse(source)
+        self.visit(tree)
+        return self.diagnostics
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        if not node.body:
+            return
+        last_stmt = node.body[-1]
+        if not isinstance(last_stmt, (ast.Return, ast.Raise)):
+            self.diagnostics.append(
+                Diagnostic(
+                    rule_id="CM007",
+                    severity=Severity.WARNING,
+                    category="Logical",
+                    message="Function does not return a value in all code paths.",
+                    file="<unknown>",
+                    line=node.lineno,
+                    column=node.col_offset + 1,
+                    confidence=0.7,
+                    source="LogicalAnalyzer",
+                    suggestion="Add a 'return' statement at the end of the function.",
+                )
+            )
+        self.generic_visit(node)
+
+    def visit_BinOp(self, node: ast.BinOp) -> None:
+        if (
+            isinstance(node.op, ast.Div)
+            and isinstance(node.right, ast.Constant)
+            and node.right.value == 0
+        ):
+            self.diagnostics.append(
+                Diagnostic(
+                    rule_id="CM002",
+                    severity=Severity.ERROR,
+                    category="Logical",
+                    message="Division by zero detected.",
+                    file="<unknown>",
+                    line=node.lineno,
+                    column=node.col_offset + 1,
+                    confidence=1.0,
+                    source="LogicalAnalyzer",
+                )
+            )
+        self.generic_visit(node)
+
+    def visit_Subscript(self, node: ast.Subscript) -> None:
+        sequence_length: int | None = None
+        if isinstance(node.value, (ast.List, ast.Tuple)):
+
+===== TEST VARIABLE =====
+     1	from codemind.analyzers.static.variable_analyzer import UndefinedVariableAnalyzer
+     2	
+     3	
+     4	def test_reports_undefined_variable() -> None:
+     5	    analyzer = UndefinedVariableAnalyzer()
+     6	    source = "print(x)\n"
+     7	    diagnostics = analyzer.analyze(source)
+     8	    assert len(diagnostics) == 1
+     9	    assert diagnostics[0].rule_id == "CM001"
+    10	    assert "x" in diagnostics[0].message
+    11	
+    12	
+    13	def test_knows_builtin_names() -> None:
+    14	    analyzer = UndefinedVariableAnalyzer()
+    15	    source = "print('hello')\n"
+    16	    diagnostics = analyzer.analyze(source)
+    17	    assert len(diagnostics) == 0
+    18	
+    19	
+    20	def test_does_not_report_variable_defined_in_scope() -> None:
+    21	    analyzer = UndefinedVariableAnalyzer()
+    22	    # در اینجا x داخل تابع تعریف شده، اما تحلیلگرِ فعلی فقط اسکوپ سراسری را می‌بیند
+    23	    source = "def func():\n    x = 10\n    print(x)\n"
+    24	    diagnostics = analyzer.analyze(source)
+    25	    assert len(diagnostics) == 0
+    26	
+    27	
+    28	def test_reports_undefined_if_used_before_definition_in_scope() -> None:
+    29	    analyzer = UndefinedVariableAnalyzer()
+    30	    # اینجا x قبل از اینکه تعریف شود، چاپ شده.
+    31	    # الان احتمالاً تحلیلگر چون در کل اسکوپ x را می‌بیند، فکر می‌کند همه چیز درست است!
+    32	    source = "def func():\n    print(x)\n    x = 10\n"
+    33	    diagnostics = analyzer.analyze(source)
+    34	    assert len(diagnostics) == 1, "باید خطا بدهد چون x قبل از تعریف استفاده شده!"
+
+===== TEST ENGINE FLOW =====
+     1	from codemind.engine import AnalysisEngine
+     2	
+     3	
+     4	def test_engine_finds_multiple_issues() -> None:
+     5	    engine = AnalysisEngine()
+     6	    source = """
+     7	x = 10
+     8	print(y)
+     9	z = x + a
+    10	"""
+    11	    results = engine.analyze_source(source)
+    12	
+    13	    assert len(results) == 2
+    14	    messages = [r.message for r in results]
+    15	    assert any("«y»" in msg for msg in messages)
+    16	    assert any("«a»" in msg for msg in messages)
+    17	
+    18	
+    19	def test_engine_combines_analyzers_and_sorts_by_line() -> None:
+    20	    engine = AnalysisEngine()
+    21	    source = "import os\nprint(missing)\n"
+    22	    results = engine.analyze_source(source)
+    23	
+    24	    rule_ids = [r.rule_id for r in results]
+    25	    assert "CM002" in rule_ids
+    26	    assert "CM001" in rule_ids
+    27	    assert results == sorted(results, key=lambda d: (d.line or 0, d.column or 0))
+
+===== TEST PARSER =====
+     1	import ast
+     2	
+     3	from codemind.parser import Parser
+     4	
+     5	
+     6	def test_parses_valid_source() -> None:
+     7	    result = Parser().parse_source("answer = 42\n")
+     8	
+     9	    assert isinstance(result.tree, ast.Module)
+    10	    assert result.source == "answer = 42\n"
+    11	    assert result.diagnostics == ()
+    12	
+    13	
+    14	def test_reports_syntax_error_with_location() -> None:
+    15	    result = Parser().parse_source("if True print('hi')\n", "example.py")
+    16	
+    17	    assert result.tree is None
+    18	    assert len(result.diagnostics) == 1
+    19	    diagnostic = result.diagnostics[0]
+    20	    assert diagnostic.rule_id == "CM000"
+    21	    assert diagnostic.category == "syntax"
+    22	    assert diagnostic.file == "example.py"
+    23	    assert diagnostic.line == 1
+    24	    assert diagnostic.column >= 1
+    25	
+    26	
+    27	def test_preserves_filename_for_valid_source() -> None:
+    28	    result = Parser().parse_source("print(1)\n", "project/main.py")
+    29	
+    30	    assert result.filename == "project/main.py"
+    31	    assert result.diagnostics == ()
+    32	
+    33	
+    34	def test_reads_file_using_python_encoding_declaration(tmp_path) -> None:
+    35	    path = tmp_path / "example.py"
+    36	    path.write_bytes(b"# coding: latin-1\nname = 'caf\xe9'\n")
+    37	
+    38	    result = Parser().parse_file(path)
+    39	
+    40	    assert isinstance(result.tree, ast.Module)
+    41	    assert "café" in result.source
+    42	    assert result.diagnostics == ()
+    43	
+    44	
+    45	def test_reports_missing_file_without_crashing(tmp_path) -> None:
+    46	    result = Parser().parse_file(tmp_path / "missing.py")
+    47	
+    48	    assert result.tree is None
+    49	    assert len(result.diagnostics) == 1
+    50	    assert result.diagnostics[0].rule_id == "CM003"
+    51	
+    52	
+    53	def test_reports_syntax_error_in_file(tmp_path) -> None:
+    54	    path = tmp_path / "broken.py"
+    55	    path.write_text("if True print('hi')\n", encoding="utf-8")
+    56	
+    57	    result = Parser().parse_file(path)
+    58	
+    59	    assert result.tree is None
+    60	    assert result.diagnostics[0].rule_id == "CM000"
+    61	    assert result.diagnostics[0].file == str(path)
+    62	
+    63	
+    64	def test_parses_empty_source() -> None:
+    65	    result = Parser().parse_source("")
+    66	    assert isinstance(result.tree, ast.Module)
+    67	    assert len(result.tree.body) == 0
+    68	
+    69	
+    70	def test_handles_unicode_characters() -> None:
+    71	    source = "name = 'طاها'\n"
+    72	    result = Parser().parse_source(source)
+    73	    assert result.tree is not None
+    74	    assert result.diagnostics == ()
+    75	
+    76	
+    77	def test_reports_indentation_error() -> None:
+    78	    result = Parser().parse_source("def func():\nprint('bad indent')")
+    79	    assert result.tree is None
+    80	    assert len(result.diagnostics) == 1
+    81	    assert result.diagnostics[0].rule_id == "CM000"
+    82	
+    83	
+    84	def test_parses_docstrings_correctly() -> None:
+    85	    source = '"""Docstring."""\nx = 1\n'
+    86	    result = Parser().parse_source(source)
+    87	    assert result.tree is not None
+    88	    assert ast.get_docstring(result.tree) == "Docstring."
+
+===== PARSER PKG =====
+     1	"""Parse Python source without executing it."""
+     2	
+     3	import ast
+     4	import tokenize
+     5	from dataclasses import dataclass
+     6	from pathlib import Path
+     7	
+     8	from codemind.diagnostics.models import Diagnostic, Severity
+     9	
+    10	
+    11	@dataclass(frozen=True, slots=True)
+    12	class ParsedSource:
+    13	    source: str
+    14	    filename: str
+    15	    tree: ast.Module | None
+    16	    diagnostics: tuple[Diagnostic, ...]
+    17	
+    18	
+    19	class Parser:
+    20	    """Read and parse source code and report syntax or file errors."""
+    21	
+    22	    def parse_source(self, source: str, filename: str = "<memory>") -> ParsedSource:
+    23	        try:
+    24	            tree = ast.parse(source, filename=filename)
+    25	        except SyntaxError as error:
+    26	            diagnostic = Diagnostic(
+    27	                rule_id="CM000",
+    28	                severity=Severity.ERROR,
+    29	                category="syntax",
+    30	                message=error.msg,
+    31	                file=filename,
+    32	                line=error.lineno or 1,
+    33	                column=error.offset or 1,
+    34	                confidence=1.0,
+    35	                source="parser",
+    36	            )
+    37	            return ParsedSource(source, filename, None, (diagnostic,))
+    38	
+    39	        return ParsedSource(source, filename, tree, ())
+    40	
+    41	    def parse_file(self, path: str | Path) -> ParsedSource:
+    42	        filename = str(path)
+    43	        try:
+    44	            with tokenize.open(filename) as stream:
+    45	                source = stream.read()
+    46	        except (OSError, UnicodeError, SyntaxError) as error:
+    47	            diagnostic = Diagnostic(
+    48	                rule_id="CM003",
+    49	                severity=Severity.ERROR,
+    50	                category="source",
+    51	                message=f"Cannot read Python source: {error}",
+    52	                file=filename,
+    53	                line=1,
+    54	                column=1,
+    55	                confidence=1.0,
+    56	                source="parser",
+    57	            )
+    58	            return ParsedSource("", filename, None, (diagnostic,))
+    59	
+    60	        return self.parse_source(source, filename=filename)

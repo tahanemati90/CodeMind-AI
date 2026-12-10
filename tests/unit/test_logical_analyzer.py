@@ -99,3 +99,45 @@ def my_func(x):
 """
     diagnostics = analyzer.analyze(source)
     assert not any(d.rule_id == "CM007" for d in diagnostics)
+def test_detects_floor_division_and_modulo_by_zero():
+    analyzer = LogicalAnalyzer()
+    diagnostics = analyzer.analyze("x = 10 // 0\ny = 10 % 0\n")
+    rules = [d.rule_id for d in diagnostics]
+    assert rules == ["CM002", "CM002"]
+
+
+def test_detects_reversed_none_comparison():
+    analyzer = LogicalAnalyzer()
+    diagnostics = analyzer.analyze("x = None == value\n")
+    assert any(d.rule_id == "CM003" for d in diagnostics)
+
+
+def test_no_false_positive_for_function_without_return():
+    analyzer = LogicalAnalyzer()
+    diagnostics = analyzer.analyze("def f():\n    print('hello')\n")
+    assert not any(d.rule_id == "CM007" for d in diagnostics)
+
+
+def test_no_false_positive_when_all_branches_return():
+    analyzer = LogicalAnalyzer()
+    code = (
+        "def check(val):\n"
+        "    if val > 0:\n"
+        "        return 1\n"
+        "    else:\n"
+        "        return -1\n"
+    )
+    diagnostics = analyzer.analyze(code)
+    assert not any(d.rule_id == "CM007" for d in diagnostics)
+
+
+def test_detects_missing_return_in_one_branch():
+    analyzer = LogicalAnalyzer()
+    code = (
+        "def check(val):\n"
+        "    if val > 0:\n"
+        "        return 1\n"
+        "    print('done')\n"
+    )
+    diagnostics = analyzer.analyze(code)
+    assert any(d.rule_id == "CM007" for d in diagnostics)
