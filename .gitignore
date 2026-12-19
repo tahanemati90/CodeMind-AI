@@ -221,3 +221,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Ubuntu venv backup
+.venv-ubuntu-backup/
