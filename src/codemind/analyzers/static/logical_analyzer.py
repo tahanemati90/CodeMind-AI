@@ -1,4 +1,5 @@
 import ast
+
 from codemind.diagnostics.models import Diagnostic, Severity
 
 
@@ -25,6 +26,9 @@ class LogicalAnalyzer(ast.NodeVisitor):
                 return True
             if isinstance(stmt, ast.If):
                 if stmt.orelse and self._block_guarantees_exit(stmt.body) and self._block_guarantees_exit(stmt.orelse):
+                    return True
+            if isinstance(stmt, ast.Try):
+                if stmt.finalbody and self._block_guarantees_exit(stmt.finalbody):
                     return True
         return False
 
@@ -78,16 +82,17 @@ class LogicalAnalyzer(ast.NodeVisitor):
                         column=node.col_offset + 1,
                         confidence=1.0,
                         source="LogicalAnalyzer",
+                        suggestion="Ensure the denominator is non-zero before division or handle ZeroDivisionError.",
                     )
                 )
         self.generic_visit(node)
 
     def visit_Subscript(self, node: ast.Subscript) -> None:
-        # CM006: بررسی اندیس خارج از محدوده برای لیست، تاپل و رشته‌های ایستا
+        # CM006: بررسی اندیس خارج از محدوده برای لیست، تاپل، رشته و بایت‌های ایستا
         sequence_length: int | None = None
         if isinstance(node.value, (ast.List, ast.Tuple)):
             sequence_length = len(node.value.elts)
-        elif isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+        elif isinstance(node.value, ast.Constant) and isinstance(node.value.value, (str, bytes)):
             sequence_length = len(node.value.value)
 
         index_value: int | None = None
@@ -152,40 +157,49 @@ class LogicalAnalyzer(ast.NodeVisitor):
                     )
         self.generic_visit(node)
 
+    def _loop_has_direct_exit(self, statements: list[ast.stmt]) -> bool:
+        """بررسی می‌کند آیا در این سطح از حلقه (بدون ورود به حلقه‌ها یا توابع داخلی) خروج رخ می‌دهد یا خیر."""
+        stack = list(statements)
+        while stack:
+            stmt = stack.pop()
+            if isinstance(stmt, (ast.Break, ast.Return, ast.Raise)):
+                return True
+            # به داخل حلقه‌ها یا توابع داخلی نرو، چون break درون آن‌ها حلقه اصلی را متوقف نمی‌کند
+            if isinstance(stmt, (ast.For, ast.While, ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                continue
+            for child in ast.iter_child_nodes(stmt):
+                if isinstance(child, ast.stmt):
+                    stack.append(child)
+        return False
+
     def visit_While(self, node: ast.While) -> None:
         # CM005: حلقه مشکوک یا بی‌نهایت
-        is_constant_true = isinstance(node.test, ast.Constant) and node.test.value is True
-        has_break = any(
-            isinstance(child, ast.Break)
-            for statement in node.body
-            for child in ast.walk(statement)
-            if not any(
-                isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))
-                for parent in ast.walk(statement)
-                if parent is child
-            )
-        )
+        is_constant_truthy = False
+        if isinstance(node.test, ast.Constant):
+            is_constant_truthy = bool(node.test.value)
 
-        if is_constant_true and not has_break:
+        has_exit = self._loop_has_direct_exit(node.body)
+
+        if is_constant_truthy and not has_exit:
             self.diagnostics.append(
                 Diagnostic(
                     rule_id="CM005",
                     severity=Severity.WARNING,
                     category="Logical",
-                    message="Potential infinite loop: 'while True' has no break.",
+                    message="Potential infinite loop: constant truthy condition without exit.",
                     file=self.filename,
                     line=node.lineno,
                     column=node.col_offset + 1,
                     confidence=0.8,
                     source="LogicalAnalyzer",
-                    suggestion="Add a reachable 'break' condition or update the loop condition.",
+                    suggestion="Add a reachable 'break', 'return', or update the loop condition.",
                 )
             )
         self.generic_visit(node)
 
     def visit_If(self, node: ast.If) -> None:
-        # CM004: شرط ثابت
-        if isinstance(node.test, ast.Constant) and isinstance(node.test.value, bool):
+        # CM004: شرط ثابت (شامل بولین، اعداد، رشته و None)
+        if isinstance(node.test, ast.Constant):
             self.diagnostics.append(
                 Diagnostic(
                     rule_id="CM004",

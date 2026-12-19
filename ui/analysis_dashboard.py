@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import queue
 import threading
+
 import customtkinter as ctk
 
+from codemind.engine import AnalysisEngine
 from models.finding import Finding
 from services.core_analysis_service import CoreAnalysisService
-from codemind.engine import AnalysisEngine
 from ui.theme import COLORS
 
 
@@ -306,12 +307,31 @@ class AnalysisDashboard(ctk.CTkToplevel):
 
         def worker():
             try:
-                result, diagnostics = self.runtime_engine.run_source(
+                static_diagnostics = self.runtime_engine.analyze_source(code, filename="playground.py")
+                result, runtime_diagnostics = self.runtime_engine.run_source(
                     code,
                     filename="playground.py",
                     timeout_seconds=5.0
                 )
-                self.result_queue.put(("runtime_done", (result, diagnostics)))
+                # Prefer the runtime explanation for the same division-by-zero line.
+                runtime_division_lines = {
+                    getattr(d, "line", None)
+                    for d in runtime_diagnostics
+                    if getattr(d, "rule_id", None) == "CMR002"
+                }
+                seen = set()
+                combined = []
+                for d in list(runtime_diagnostics) + list(static_diagnostics):
+                    rule_id = getattr(d, "rule_id", None)
+                    line = getattr(d, "line", None)
+                    if rule_id == "CM002" and line in runtime_division_lines:
+                        continue
+                    key = (line, rule_id, getattr(d, "message", None))
+                    if key not in seen:
+                        seen.add(key)
+                        combined.append(d)
+                combined.sort(key=lambda d: (getattr(d, "line", 0) or 0, getattr(d, "column", 0) or 0))
+                self.result_queue.put(("runtime_done", (result, combined)))
             except Exception as exc:
                 self.result_queue.put(("runtime_error", str(exc)))
 
@@ -381,9 +401,53 @@ class AnalysisDashboard(ctk.CTkToplevel):
                     self.progress.set(0)
                     self.run_button.configure(state="normal", text="Scan Project Files")
                     self.status_label.configure(text=f"Status: Error - {payload}")
+                elif kind in ("runtime_done", "runtime_error"):
+                    self._finish_snippet_execution(kind, payload)
         except queue.Empty:
             pass
-        self.after(100, self._poll_worker)
+        finally:
+            self.after(100, self._poll_worker)
+
+    def _finish_snippet_execution(self, kind, payload):
+        try:
+            if kind == "runtime_error":
+                output = f"CodeMind could not complete the execution:\n{payload}"
+                status = "Status: Execution error"
+            else:
+                result, diagnostics = payload
+                sections = []
+                for field in ("stdout", "stderr", "traceback"):
+                    text = getattr(result, field, None)
+                    if text:
+                        sections.append(f"[{field}]\n{text.rstrip()}")
+
+                if diagnostics:
+                    diag_lines = []
+                    for item in diagnostics:
+                        msg = getattr(item, 'message', str(item))
+                        sugg = getattr(item, 'suggestion', None)
+                        line_no = getattr(item, 'line', None)
+                        line_str = f" (خط {line_no})" if line_no else ""
+                        diag_lines.append(f"💡 توضیح انسانی{line_str}:\n{msg}")
+                        if sugg:
+                            diag_lines.append(f"🛠️ پیشنهاد اصلاح:\n{sugg}")
+                    sections.append("[CodeMind Diagnostics]\n" + "\n\n".join(diag_lines))
+                output = "\n\n".join(sections) if sections else "Execution completed with no output."
+                status = "Status: Success" if result.exit_code == 0 else f"Status: Exit code {result.exit_code}"
+
+                output = "\n\n".join(sections) or "Program produced no output."
+                status = "Status: Execution finished"
+
+            self.runtime_output.configure(state="normal")
+            try:
+                self.runtime_output.delete("1.0", "end")
+                self.runtime_output.insert("1.0", output)
+            finally:
+                self.runtime_output.configure(state="disabled")
+            self.status_label.configure(text=status)
+        finally:
+            self.is_executing = False
+            self.btn_run_code.configure(state="normal", text="▶ Run Code")
 
     def _update_stats(self):
         counts = {"critical": 0, "error": 0, "warning": 0, "info": 0}

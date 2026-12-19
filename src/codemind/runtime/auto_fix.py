@@ -1,5 +1,13 @@
+# src/codemind/runtime/auto_fix.py
+from __future__ import annotations
+
+import re
 from dataclasses import dataclass
 
+BLOCK_KEYWORDS = (
+    'if', 'elif', 'else', 'while', 'for',
+    'def', 'class', 'try', 'except', 'finally', 'with'
+)
 
 @dataclass(frozen=True, slots=True)
 class FixResult:
@@ -9,54 +17,62 @@ class FixResult:
     rule_id: str | None = None
     description: str | None = None
 
-
 class AutoFixEngine:
-    """اصلاح خودکار و محافظه‌کارانه برای خطاهای ساده و قطعی."""
-
     def attempt_fix(self, source: str) -> FixResult:
+        # 1. اگر کد از قبل سالم است نیازی به اصلاح نیست
         try:
-            compile(source, "<codemind>", "exec")
-            return FixResult(applied=False, original_source=source, fixed_source=source)
-        except SyntaxError as exc:
-            if exc.msg and "expected ':'" in exc.msg and exc.lineno is not None:
-                fixed = self._fix_missing_colon_if(source, exc.lineno)
-                if fixed is not None:
-                    return FixResult(
-                        applied=True,
-                        original_source=source,
-                        fixed_source=fixed,
-                        rule_id="FIX_IF_COLON",
-                        description="افزودن دونقطه (:) جاافتاده در انتهای عبارت شرطی if",
-                    )
+            compile(source, '<codemind_probe>', 'exec')
+            return FixResult(
+                applied=False,
+                original_source=source,
+                fixed_source=source,
+                rule_id=None,
+                description='کد بدون خطای گرامری است و نیازی به اصلاح ندارد.',
+            )
+        except SyntaxError:
+            pass
 
-        return FixResult(applied=False, original_source=source, fixed_source=source)
-
-    @staticmethod
-    def _fix_missing_colon_if(source: str, lineno: int) -> str | None:
         lines = source.splitlines(keepends=True)
-        if not (1 <= lineno <= len(lines)):
-            return None
+        for idx, line in enumerate(lines):
+            stripped = line.rstrip('\r\n')
+            head = stripped.rstrip(' \t')
+            if head.endswith(':'):
+                continue
 
-        idx = lineno - 1
-        line = lines[idx]
-        stripped = line.rstrip("\r\n")
-        head = stripped.rstrip(" \t")
+            leading_removed = head.lstrip(' \t')
+            matched_kw = None
+            for kw in BLOCK_KEYWORDS:
+                if leading_removed == kw or leading_removed.startswith(kw + ' '):
+                    matched_kw = kw
+                    break
 
-        # فقط روی خطوط if ساده بدون کامنت کار می‌کنیم تا تغییری اشتباه اعمال نشود
-        leading_removed = head.lstrip(" \t")
-        if not (leading_removed.startswith("if ") or leading_removed.startswith("if\t")):
-            return None
-        if "#" in head:
-            return None
+            if not matched_kw:
+                continue
 
-        # دونقطه قبل از فاصله یا کاراکترهای پایانی خط اضافه می‌شود
-        suffix = line[len(head):]
-        fixed_line = head + ":" + suffix
-        lines[idx] = fixed_line
-        candidate = "".join(lines)
+            # افزودن دو نقطه در انتهای عبارت
+            nl = line[len(stripped):] if len(line) > len(stripped) else '\n'
+            candidate_lines = list(lines)
+            candidate_lines[idx] = head + ':' + nl
+            candidate = ''.join(candidate_lines)
 
-        try:
-            compile(candidate, "<codemind>", "exec")
-            return candidate
-        except Exception:
-            return None
+            try:
+                compile(candidate, '<codemind_fix>', 'exec')
+                rule = 'FIX_IF_COLON' if matched_kw == 'if' else 'FIX_BLOCK_COLON'
+                desc = f'افزودن دو‌نقطه (:) در انتهای ساختار {matched_kw}'
+                return FixResult(
+                    applied=True,
+                    original_source=source,
+                    fixed_source=candidate,
+                    rule_id=rule,
+                    description=desc,
+                )
+            except Exception:
+                continue
+
+        return FixResult(
+            applied=False,
+            original_source=source,
+            fixed_source=source,
+            rule_id=None,
+            description='قاعدهٔ اصلاح خودکار منطبقی یافت نشد.',
+        )

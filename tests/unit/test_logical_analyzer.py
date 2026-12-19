@@ -141,3 +141,37 @@ def test_detects_missing_return_in_one_branch():
     )
     diagnostics = analyzer.analyze(code)
     assert any(d.rule_id == "CM007" for d in diagnostics)
+
+
+def test_reports_constant_condition_for_literal_numbers_and_strings():
+    analyzer = LogicalAnalyzer()
+    source = "if 1:\n    pass\nelif 0:\n    pass\nelif 'yes':\n    pass\n"
+    diagnostics = analyzer.analyze(source)
+    cm004 = [d for d in diagnostics if d.rule_id == "CM004"]
+    assert len(cm004) == 3
+
+
+def test_reports_while_true_with_nested_loop_break_as_infinite():
+    analyzer = LogicalAnalyzer()
+    # break فقط حلقه داخلی را قطع می‌کند، پس حلقه بیرونی همچنان بی‌نهایت است
+    source = """
+while True:
+    for item in [1, 2]:
+        break
+"""
+    diagnostics = analyzer.analyze(source)
+    assert any(d.rule_id == "CM005" for d in diagnostics)
+
+
+def test_accepts_while_true_with_return_or_raise():
+    analyzer = LogicalAnalyzer()
+    code_return = "def f():\n    while True:\n        return 42\n"
+    code_raise = "while True:\n    raise RuntimeError('stop')\n"
+    assert not any(d.rule_id == "CM005" for d in analyzer.analyze(code_return))
+    assert not any(d.rule_id == "CM005" for d in analyzer.analyze(code_raise))
+
+
+def test_reports_out_of_range_bytes_index():
+    analyzer = LogicalAnalyzer()
+    diagnostics = analyzer.analyze("b = b'hello'[10]\n")
+    assert any(d.rule_id == "CM006" for d in diagnostics)
